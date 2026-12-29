@@ -53,7 +53,14 @@ jobs:
             int hits[kMax];
             int used = 0;
 
+            // Chunk and mob matrices also look like cameras, but are shifted away from the
+            // origin. Positions are camera-relative, so the real camera has almost no shift.
+            static bool atCamera(const float *m) {
+              return std::fabs(m[12]) < 1.5f && std::fabs(m[13]) < 1.5f && std::fabs(m[15]) < 1.5f;
+            }
+
             void add(const float *m) {
+              if (!atCamera(m)) return;
               for (int i = 0; i < used; ++i)
                 if (std::memcmp(mats[i], m, sizeof mats[i]) == 0) { ++hits[i]; return; }
               if (used == kMax) return;
@@ -171,6 +178,100 @@ jobs:
 
           }  // namespace lod
           LODEOF
+          cat > src/scan.hpp <<'LODEOF'
+          #pragma once
+          // Finds the player's position by searching this process's memory for the
+          // coordinates shown on screen, then narrowing the matches each time you move.
+          #include <cmath>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <sys/syscall.h>
+          #include <sys/uio.h>
+          #include <unistd.h>
+          #include <vector>
+
+          namespace lod {
+
+          struct Vec3 { float x, y, z; };
+
+          // Fails quietly instead of crashing if the memory has gone away.
+          inline long readSelf(uintptr_t address, void *out, size_t size) {
+            iovec local{out, size}, remote{reinterpret_cast<void *>(address), size};
+            return syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0);
+          }
+
+          // The screen shows whole blocks; the game may store feet or eye height.
+          inline bool matches(const Vec3 &v, int x, int y, int z) {
+            return v.x >= x - 0.01f && v.x < x + 1.01f && v.y >= y - 0.01f && v.y < y + 2.7f &&
+                   v.z >= z - 0.01f && v.z < z + 1.01f;
+          }
+
+          struct Finder {
+            static constexpr size_t kMaxHits = 500000;
+            std::vector<uintptr_t> hits;
+
+            void scanAll(int x, int y, int z) {
+              hits.clear();
+              FILE *maps = std::fopen("/proc/self/maps", "r");
+              if (!maps) return;
+              constexpr size_t kChunk = 1 << 20;
+              std::vector<unsigned char> buffer(kChunk);
+              char line[512];
+              while (hits.size() < kMaxHits && std::fgets(line, sizeof line, maps)) {
+                unsigned long long from = 0, to = 0;
+                char perms[5] = {}, path[256] = {};
+                if (std::sscanf(line, "%llx-%llx %4s %*s %*s %*s %255s", &from, &to, perms, path) < 3) continue;
+                // Only the game's own data: no files, devices, stacks or Java heap.
+                if (std::strncmp(perms, "rw-p", 4) != 0) continue;
+                if (path[0] == '/' || std::strncmp(path, "[stack", 6) == 0 || std::strstr(path, "dalvik")) continue;
+                // The search buffer holds copies of what it reads, so ignore hits inside it.
+                const uintptr_t mine = reinterpret_cast<uintptr_t>(buffer.data());
+                for (uintptr_t at = from; at < to && hits.size() < kMaxHits; at += kChunk - 8) {
+                  const size_t want = to - at < kChunk ? static_cast<size_t>(to - at) : kChunk;
+                  const long got = readSelf(at, buffer.data(), want);
+                  for (long i = 0; i + 12 <= got && hits.size() < kMaxHits; i += 4) {
+                    Vec3 v;
+                    std::memcpy(&v, buffer.data() + i, sizeof v);
+                    // A chunk's last 8 bytes are read again by the next one; count them once.
+                    if (at + i - mine >= kChunk && matches(v, x, y, z) && (hits.empty() || hits.back() != at + i)) hits.push_back(at + i);
+                  }
+                  if (to - at <= kChunk) break;
+                }
+              }
+              std::fclose(maps);
+            }
+
+            void narrow(int x, int y, int z) {
+              std::vector<uintptr_t> kept;
+              for (uintptr_t address : hits) {
+                Vec3 v;
+                if (readSelf(address, &v, sizeof v) == sizeof v && matches(v, x, y, z)) kept.push_back(address);
+              }
+              hits.swap(kept);
+            }
+          };
+
+          // The value most of the first matches agree on, so one stray copy cannot win.
+          inline bool currentPosition(const std::vector<uintptr_t> &hits, Vec3 &out) {
+            Vec3 values[64];
+            int n = 0;
+            for (uintptr_t address : hits) {
+              if (n == 64) break;
+              if (readSelf(address, &values[n], sizeof(Vec3)) == sizeof(Vec3)) ++n;
+            }
+            int best = 0;
+            for (int i = 0; i < n; ++i) {
+              int votes = 0;
+              for (int j = 0; j < n; ++j)
+                if (std::fabs(values[i].x - values[j].x) < 0.5f && std::fabs(values[i].z - values[j].z) < 0.5f) ++votes;
+              if (votes > best) { best = votes; out = values[i]; }
+            }
+            return best > 0;
+          }
+
+          }  // namespace lod
+          LODEOF
           cat > src/main.cpp <<'LODEOF'
           #include <pl/Mod.hpp>
           #include <pl/ModMenu.hpp>
@@ -180,12 +281,13 @@ jobs:
           #include <atomic>
           #include <cstdio>
           #include <dlfcn.h>
-          #include <set>
+          #include <mutex>
+          #include <thread>
           #include <string>
-          #include <unordered_map>
           #include <vector>
 
           #include "lodcore.hpp"
+          #include "scan.hpp"
 
           namespace {
 
@@ -195,52 +297,13 @@ jobs:
           thread_local lod::Picker gPicker;
           thread_local bool gDrawing = false;
           lod::Markers gMarkers;
+          thread_local bool gDrawnUnderUi = false, gUnderUi = false;
+          thread_local int gWorld = 0, gLastWorld = 0;  // world matrices this frame / last frame
           EGLContext gContext = EGL_NO_CONTEXT;
 
           using MatrixFn = void (*)(GLint, GLsizei, GLboolean, const GLfloat *);
           using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
           MatrixFn gMatrix = nullptr;
-          using VectorFn = void (*)(GLint, GLsizei, const GLfloat *);
-          VectorFn gVector = nullptr;
-          bool gHookedVector = false;
-          thread_local bool gDrawnUnderUi = false, gUnderUi = false, gHavePos = false;
-          thread_local float gPos[3];
-          thread_local std::unordered_map<GLint, GLint> gPosLocation;  // program -> location
-          thread_local std::set<std::string> gNames;                   // position-like uniforms
-
-          // Looks up, once per shader program, where the game puts the camera position.
-          GLint positionLocation() {
-            GLint program = 0;
-            glGetIntegerv(GL_CURRENT_PROGRAM, &program);
-            if (program <= 0) return -1;
-            auto it = gPosLocation.find(program);
-            if (it != gPosLocation.end()) return it->second;
-            GLint count = 0;
-            glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
-            for (GLint i = 0; i < count && gNames.size() < 8; ++i) {
-              char name[64] = {};
-              GLint size = 0;
-              GLenum type = 0;
-              glGetActiveUniform(program, i, sizeof name, nullptr, &size, &type, name);
-              const std::string n = name;
-              if (n.find("Pos") != n.npos || n.find("Origin") != n.npos || n.find("Camera") != n.npos)
-                gNames.insert(n);
-            }
-            const GLint location = glGetUniformLocation(program, "ViewPositionAndTime");
-            gPosLocation[program] = location;
-            return location;
-          }
-
-          void vectorHook(GLint location, GLsizei count, const GLfloat *value) {
-            if (!gDrawing && gOn && value && count >= 1) {
-              const GLint wanted = positionLocation();
-              if (wanted >= 0 && location == wanted) {
-                for (int i = 0; i < 3; ++i) gPos[i] = value[i];
-                gHavePos = true;
-              }
-            }
-            gVector(location, count, value);
-          }
           SwapFn gSwap = nullptr;
 
           void matrixHook(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
@@ -249,8 +312,10 @@ jobs:
               float m[16];
               for (int i = 0; i < 16; ++i) m[i] = transpose ? value[(i % 4) * 4 + i / 4] : value[i];
               if (lod::isWorldViewProj(m)) {
+                ++gWorld;
                 gPicker.add(m);
               } else if (!gDrawnUnderUi && lod::isUiProj(m) && gPicker.best() &&
+                         gWorld * 10 >= gLastWorld * 8 &&  // not an early pass before the terrain
                          eglGetCurrentContext() == gContext) {
                 // The HUD is about to start: draw now so it lands on top of the markers.
                 gDrawing = true;
@@ -262,24 +327,60 @@ jobs:
             gMatrix(location, count, transpose, value);
           }
 
+          std::mutex gFindLock;
+          std::string gTyped;  // coordinates typed into the menu
+          std::vector<uintptr_t> gHits;
+          std::string gFindNote = "type your coordinates in the menu, then press Find me";
+          std::atomic<bool> gBusy{false};
+
+          // Reads the first three whole numbers, so "306 -60 44" and "306, -60, 44" both work.
+          bool parse(const std::string &text, int (&out)[3]) {
+            const char *p = text.c_str();
+            int n = 0, used = 0;
+            while (*p && n < 3) {
+              if (std::sscanf(p, "%d%n", &out[n], &used) == 1) { ++n; p += used; }
+              else ++p;
+            }
+            return n == 3;
+          }
+
+          void findMe() {
+            int c[3];
+            std::string text;
+            { std::lock_guard<std::mutex> lock(gFindLock); text = gTyped; }
+            if (!parse(text, c) || gBusy.exchange(true)) return;
+            std::thread([x = c[0], y = c[1], z = c[2]] {
+              lod::Finder finder;
+              { std::lock_guard<std::mutex> lock(gFindLock); finder.hits = gHits; gFindNote = "searching..."; }
+              const bool again = !finder.hits.empty();
+              if (again) finder.narrow(x, y, z);
+              else finder.scanAll(x, y, z);
+              std::lock_guard<std::mutex> lock(gFindLock);
+              gHits = finder.hits;
+              if (!gHits.empty()) gFindNote = "matches: " + std::to_string(gHits.size());
+              else gFindNote = again ? "lost it: press Find me again" : "nothing matched: check the numbers";
+              gBusy = false;
+            }).detach();
+          }
+
           void showStatus(bool found) {
             static int frames = 0;
             if (++frames % 30) return;
             const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
             char line[5][160];
-            std::snprintf(line[0], sizeof line[0], "LOD probe 0.2.0 | %s", version ? version : "no GL");
+            std::snprintf(line[0], sizeof line[0], "LOD probe 0.3.0 | %s", version ? version : "no GL");
             std::snprintf(line[1], sizeof line[1], "matrix hook: %s | uploads: %d",
                           gHookedMatrix ? "ok" : "FAILED", gUploads.exchange(0));
             std::snprintf(line[2], sizeof line[2], "camera: %s", found ? "FOUND" : "not found");
-            if (gHavePos)
-              std::snprintf(line[3], sizeof line[3], "position: %.1f %.1f %.1f | layer: %s", gPos[0], gPos[1], gPos[2],
-                            gUnderUi ? "under HUD" : "on top");
-            else
-              std::snprintf(line[3], sizeof line[3], "position: not found (hook %s) | layer: %s",
-                            gHookedVector ? "ok" : "FAILED", gUnderUi ? "under HUD" : "on top");
-            std::string names = "names:";
-            for (const auto &n : gNames) names += " " + n;
-            std::snprintf(line[4], sizeof line[4], "%s", names.c_str());
+            {
+              std::lock_guard<std::mutex> lock(gFindLock);
+              lod::Vec3 you;
+              if (!gBusy && lod::currentPosition(gHits, you))
+                std::snprintf(line[3], sizeof line[3], "you: %.1f %.1f %.1f | %s", you.x, you.y, you.z, gFindNote.c_str());
+              else
+                std::snprintf(line[3], sizeof line[3], "you: ? | %s", gFindNote.c_str());
+            }
+            std::snprintf(line[4], sizeof line[4], "layer: %s", gUnderUi ? "under HUD" : "on top");
             std::vector<pl::modmenu::DrawCommand> commands;
             for (int i = 0; i < 5; ++i) {
               pl::modmenu::DrawCommand c;
@@ -299,7 +400,6 @@ jobs:
               if (eglGetCurrentContext() != gContext) {  // new context: old GL objects are gone
                 gContext = eglGetCurrentContext();
                 gMarkers = lod::Markers{};
-                gPosLocation.clear();
               }
               const float *viewProj = gPicker.best();
               EGLint width = 0, height = 0;
@@ -315,6 +415,8 @@ jobs:
             }
             gPicker.clear();
             gDrawnUnderUi = false;
+            gLastWorld = gWorld;
+            gWorld = 0;
             return gSwap(display, surface);
           }
 
@@ -338,13 +440,20 @@ jobs:
                     gOn = enabled;
                     if (!enabled) pl::modmenu::submitDrawCommands("lod_probe", {});
                   })
+                  .config("coords", "Your coordinates", pl::modmenu::ConfigType::Text, "")
+                  .config("find", "Find me", pl::modmenu::ConfigType::Button)
+                  .onConfigChanged([](std::string_view, std::string_view key, std::string_view value) {
+                    if (key == "coords") {
+                      std::lock_guard<std::mutex> lock(gFindLock);
+                      gTyped = std::string(value);
+                    } else if (key == "find") {
+                      findMe();
+                    }
+                  })
                   .registerModule();
               if (!gHookedMatrix)
                 gHookedMatrix = hookSymbol("libGLESv2.so", "glUniformMatrix4fv",
                                            reinterpret_cast<void *>(matrixHook), reinterpret_cast<void **>(&gMatrix));
-              if (!gHookedVector)
-                gHookedVector = hookSymbol("libGLESv2.so", "glUniform4fv",
-                                           reinterpret_cast<void *>(vectorHook), reinterpret_cast<void **>(&gVector));
               if (!gHookedSwap)
                 gHookedSwap = hookSymbol("libEGL.so", "eglSwapBuffers",
                                          reinterpret_cast<void *>(swapHook), reinterpret_cast<void **>(&gSwap));
@@ -366,7 +475,7 @@ jobs:
           PL_REGISTER_MOD(LodProbe, gMod);
           LODEOF
           # Menu structs must match LeviLauncher 1.7.8, or the game crashes on start.
-          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/; s/"0.1.0"/"0.2.0"/' CMakeLists.txt
+          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/; s/"0.1.0"/"0.3.0"/' CMakeLists.txt
           grep -q cc08b40a31471d3e2dedb267f5f17b28da2b0604 CMakeLists.txt
           sed -i 's/"clange_me" CACHE STRING "LeviLauncher mod author"/"Abhi123boss" CACHE STRING "LeviLauncher mod author"/; s/"clange_me"/"lod_probe"/g; s/"Clange Me Mod"/"LOD Probe"/' CMakeLists.txt
           echo 'target_link_libraries(lod_probe PRIVATE EGL GLESv3 dl)' >> CMakeLists.txt
