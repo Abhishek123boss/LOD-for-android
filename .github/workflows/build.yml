@@ -313,7 +313,11 @@ jobs:
           thread_local bool gDrawing = false;
           lod::Markers gMarkers;
           thread_local bool gDrawnUnderUi = false, gUnderUi = false;
-          thread_local int gWorld = 0, gLastWorld = 0;  // world matrices this frame / last frame
+          thread_local int gWorld = 0, gLastWorld = 0;  // WVP candidates this frame / last frame
+          thread_local int gCameraGate = 0, gUiCount = 0, gFiniteCount = 0;
+          thread_local float gPreviousMatrix[16] = {};
+          thread_local bool gHavePreviousMatrix = false;
+          thread_local float gMatrixDelta = 0.f;
           EGLContext gContext = EGL_NO_CONTEXT;
 
           using MatrixFn = void (*)(GLint, GLsizei, GLboolean, const GLfloat *);
@@ -326,10 +330,16 @@ jobs:
               ++gUploads;
               float m[16];
               for (int i = 0; i < 16; ++i) m[i] = transpose ? value[(i % 4) * 4 + i / 4] : value[i];
+              bool finite = true;
+              for (int i = 0; i < 16; ++i) if (!std::isfinite(m[i])) { finite = false; break; }
+              if (finite) ++gFiniteCount;
               if (lod::isWorldViewProj(m)) {
                 ++gWorld;
+                if (lod::Picker::atCamera(m)) ++gCameraGate;
                 gPicker.add(m);
-              } else if (!gDrawnUnderUi && lod::isUiProj(m) && gPicker.best() &&
+              } else if (lod::isUiProj(m)) {
+                ++gUiCount;
+                if (!gDrawnUnderUi && gPicker.best() &&
                          gWorld * 10 >= gLastWorld * 8 &&  // not an early pass before the terrain
                          eglGetCurrentContext() == gContext) {
                 // The HUD is about to start: draw now so it lands on top of the markers.
@@ -337,6 +347,7 @@ jobs:
                 gMarkers.draw(gPicker.best(), 0, 0);
                 gDrawing = false;
                 gDrawnUnderUi = true;
+                }
               }
             }
             gMatrix(location, count, transpose, value);
@@ -382,27 +393,45 @@ jobs:
             static int frames = 0;
             if (++frames % 30) return;
             const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
-            char line[5][160];
-            std::snprintf(line[0], sizeof line[0], "LOD foundation 0.3.3 | %s", version ? version : "no GL");
-            std::snprintf(line[1], sizeof line[1], "matrix hook: %s | uploads: %d",
-                          gHookedMatrix ? "ok" : "FAILED", gUploads.exchange(0));
-            std::snprintf(line[2], sizeof line[2], "camera: %s", found ? "FOUND" : "not found");
+            char line[7][180];
+            const float *candidate = gPicker.best();
+            std::snprintf(line[0], sizeof line[0], "LOD matrix diagnostics 0.3.4 | %s", version ? version : "no GL");
+            std::snprintf(line[1], sizeof line[1], "hook:%s uploads:%d finite:%d",
+                          gHookedMatrix ? "ok" : "FAILED", gUploads.exchange(0), gFiniteCount);
+            std::snprintf(line[2], sizeof line[2], "WVP:%d gate:%d unique:%d UI:%d",
+                          gWorld, gCameraGate, gPicker.used, gUiCount);
+            if (candidate) {
+              float delta = 0.f;
+              if (gHavePreviousMatrix)
+                for (int i = 0; i < 16; ++i) {
+                  const float d = std::fabs(candidate[i] - gPreviousMatrix[i]);
+                  if (d > delta) delta = d;
+                }
+              std::memcpy(gPreviousMatrix, candidate, sizeof gPreviousMatrix);
+              gHavePreviousMatrix = true;
+              gMatrixDelta = delta;
+              std::snprintf(line[3], sizeof line[3], "M:%+.2f %+.2f %+.2f %+.2f d:%.3f",
+                            candidate[0], candidate[5], candidate[10], candidate[14], gMatrixDelta);
+            } else {
+              std::snprintf(line[3], sizeof line[3], "M:none (no accepted candidate)");
+            }
             {
               std::lock_guard<std::mutex> lock(gFindLock);
               lod::Vec3 you;
               if (!gBusy && lod::currentPosition(gHits, you))
-                std::snprintf(line[3], sizeof line[3], "you: %.1f %.1f %.1f | %s", you.x, you.y, you.z, gFindNote.c_str());
+                std::snprintf(line[4], sizeof line[4], "you: %.1f %.1f %.1f | %s", you.x, you.y, you.z, gFindNote.c_str());
               else
-                std::snprintf(line[3], sizeof line[3], "you: ? | %s", gFindNote.c_str());
+                std::snprintf(line[4], sizeof line[4], "you: ? | %s", gFindNote.c_str());
             }
-            std::snprintf(line[4], sizeof line[4], "layer: %s", gUnderUi ? "under HUD" : "on top");
+            std::snprintf(line[5], sizeof line[5], "matrix candidate: %s", found ? "FOUND" : "none");
+            std::snprintf(line[6], sizeof line[6], "layer: %s", gUnderUi ? "under HUD" : "on top");
             std::vector<pl::modmenu::DrawCommand> commands;
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 7; ++i) {
               pl::modmenu::DrawCommand c;
               c.type = pl::modmenu::DrawCommandType::Text;
-              c.x = 60;
-              c.y = 160 + i * 40.f;
-              c.size = 30;
+              c.x = 38;
+              c.y = 130 + i * 32.f;
+              c.size = 24;
               c.color = 0xFFFFFFFF;
               c.text = line[i];
               commands.push_back(c);
@@ -432,6 +461,9 @@ jobs:
             gDrawnUnderUi = false;
             gLastWorld = gWorld;
             gWorld = 0;
+            gCameraGate = 0;
+            gUiCount = 0;
+            gFiniteCount = 0;
             return gSwap(display, surface);
           }
 
@@ -490,7 +522,7 @@ jobs:
           PL_REGISTER_MOD(LodProbe, gMod);
           LODEOF
           # Menu structs must match LeviLauncher 1.7.8, or the game crashes on start.
-          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/; s/"0.1.0"/"0.3.3"/' CMakeLists.txt
+          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/; s/"0.1.0"/"0.3.4"/' CMakeLists.txt
           grep -q cc08b40a31471d3e2dedb267f5f17b28da2b0604 CMakeLists.txt
           sed -i 's/"clange_me" CACHE STRING "LeviLauncher mod author"/"Abhi123boss" CACHE STRING "LeviLauncher mod author"/; s/"clange_me"/"lod_probe"/g; s/"Clange Me Mod"/"LOD Probe"/' CMakeLists.txt
           echo 'target_link_libraries(lod_probe PRIVATE EGL GLESv3 dl)' >> CMakeLists.txt
@@ -499,12 +531,12 @@ jobs:
           test -s src/lodcore.hpp
           test -s src/scan.hpp
           test -s src/main.cpp
-          grep -q 'LOD foundation 0.3.3' src/main.cpp
+          grep -q 'LOD matrix diagnostics 0.3.4' src/main.cpp
           grep -q 'cc08b40a31471d3e2dedb267f5f17b28da2b0604' CMakeLists.txt
       - name: Build
         shell: pwsh
         run: ./scripts/package.ps1 -Abi arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
-          name: LODDepthOcclusionTest
+          name: LODMatrixDiagnostics
           path: build-arm64-v8a/*.levipack
