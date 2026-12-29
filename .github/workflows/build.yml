@@ -147,9 +147,19 @@ jobs:
               glGetIntegerv(GL_VIEWPORT, vp);
               GLboolean mask[4];
               glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-              const GLenum caps[] = {GL_DEPTH_TEST, GL_STENCIL_TEST, GL_SCISSOR_TEST, GL_CULL_FACE, GL_BLEND};
-              GLboolean on[5];
-              for (int i = 0; i < 5; ++i) { on[i] = glIsEnabled(caps[i]); glDisable(caps[i]); }
+              // Keep depth testing enabled so existing terrain can occlude the markers.
+              // Do not write marker depth into the game's depth buffer.
+              const GLenum caps[] = {GL_STENCIL_TEST, GL_SCISSOR_TEST, GL_CULL_FACE, GL_BLEND};
+              GLboolean on[4];
+              for (int i = 0; i < 4; ++i) { on[i] = glIsEnabled(caps[i]); glDisable(caps[i]); }
+              const GLboolean depthWasOn = glIsEnabled(GL_DEPTH_TEST);
+              GLint oldDepthFunc = GL_LESS;
+              GLboolean oldDepthMask = GL_TRUE;
+              glGetIntegerv(GL_DEPTH_FUNC, &oldDepthFunc);
+              glGetBooleanv(GL_DEPTH_WRITEMASK, &oldDepthMask);
+              glEnable(GL_DEPTH_TEST);
+              glDepthFunc(GL_LEQUAL);
+              glDepthMask(GL_FALSE);
 
               if (program || init()) {
                 if (width > 0) {
@@ -173,7 +183,10 @@ jobs:
               glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
               glViewport(vp[0], vp[1], vp[2], vp[3]);
               glColorMask(mask[0], mask[1], mask[2], mask[3]);
-              for (int i = 0; i < 5; ++i)
+              glDepthMask(oldDepthMask);
+              glDepthFunc(oldDepthFunc);
+              if (!depthWasOn) glDisable(GL_DEPTH_TEST);
+              for (int i = 0; i < 4; ++i)
                 if (on[i]) glEnable(caps[i]);
             }
           };
@@ -370,7 +383,7 @@ jobs:
             if (++frames % 30) return;
             const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
             char line[5][160];
-            std::snprintf(line[0], sizeof line[0], "LOD foundation 0.3.2 | %s", version ? version : "no GL");
+            std::snprintf(line[0], sizeof line[0], "LOD foundation 0.3.3 | %s", version ? version : "no GL");
             std::snprintf(line[1], sizeof line[1], "matrix hook: %s | uploads: %d",
                           gHookedMatrix ? "ok" : "FAILED", gUploads.exchange(0));
             std::snprintf(line[2], sizeof line[2], "camera: %s", found ? "FOUND" : "not found");
@@ -435,7 +448,7 @@ jobs:
             bool enable(pl::mod::ModContext &context) {
               gOn = true;
               (void)pl::modmenu::ModuleBuilder("lod_probe", "LOD Probe")
-                  .description("LOD depth test: player + matrix probe")
+                  .description("LOD depth occlusion test: player + matrix probe")
                   .modId(context.id())
                   .defaultEnabled(true)
                   .onToggle([](std::string_view, bool enabled) {
@@ -477,7 +490,7 @@ jobs:
           PL_REGISTER_MOD(LodProbe, gMod);
           LODEOF
           # Menu structs must match LeviLauncher 1.7.8, or the game crashes on start.
-          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/; s/"0.1.0"/"0.3.2"/' CMakeLists.txt
+          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/; s/"0.1.0"/"0.3.3"/' CMakeLists.txt
           grep -q cc08b40a31471d3e2dedb267f5f17b28da2b0604 CMakeLists.txt
           sed -i 's/"clange_me" CACHE STRING "LeviLauncher mod author"/"Abhi123boss" CACHE STRING "LeviLauncher mod author"/; s/"clange_me"/"lod_probe"/g; s/"Clange Me Mod"/"LOD Probe"/' CMakeLists.txt
           echo 'target_link_libraries(lod_probe PRIVATE EGL GLESv3 dl)' >> CMakeLists.txt
@@ -486,12 +499,12 @@ jobs:
           test -s src/lodcore.hpp
           test -s src/scan.hpp
           test -s src/main.cpp
-          grep -q 'LOD foundation 0.3.2' src/main.cpp
+          grep -q 'LOD foundation 0.3.3' src/main.cpp
           grep -q 'cc08b40a31471d3e2dedb267f5f17b28da2b0604' CMakeLists.txt
       - name: Build
         shell: pwsh
         run: ./scripts/package.ps1 -Abi arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
-          name: LODDepthTest
+          name: LODDepthOcclusionTest
           path: build-arm64-v8a/*.levipack
