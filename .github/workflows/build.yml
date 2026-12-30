@@ -17,11 +17,457 @@ jobs:
           sudo apt-get install -y ninja-build
       - name: Write mod code
         run: |
+          cat > src/world.hpp <<'LODEOF'
+          #pragma once
+          // Read-only reader for a Bedrock world's LevelDB folder. It opens the table and
+          // log files directly, so it never locks or changes the save.
+          #include <algorithm>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <dirent.h>
+          #include <string>
+          #include <unistd.h>
+          #include <unordered_map>
+          #include <vector>
+          #include <zlib.h>
+
+          namespace lod {
+
+          using Bytes = std::vector<uint8_t>;
+
+          struct Rgb { uint8_t r, g, b; };
+          inline const Rgb kColors[] = {
+              {0, 0, 0},       {95, 140, 60},   {52, 105, 40},   {55, 95, 200},   {220, 210, 160},
+              {125, 125, 125}, {135, 96, 66},   {240, 245, 250}, {160, 190, 250}, {230, 100, 20},
+              {160, 130, 80},  {150, 90, 65},   {190, 105, 45},  {80, 80, 85},    {200, 200, 200}};
+
+          // 0 means "look through it": air and small plants.
+          inline uint8_t colorFor(std::string name) {
+            if (name.rfind("minecraft:", 0) == 0) name.erase(0, 10);
+            auto has = [&](const char *s) { return name.find(s) != std::string::npos; };
+            static const char *const skip[] = {"air", "short_grass", "tallgrass", "tall_grass", "fern", "large_fern",
+                                               "seagrass", "kelp", "vine", "torch", "poppy", "dandelion", "deadbush",
+                                               "structure_void", "light_block"};
+            for (const char *s : skip)
+              if (name == s) return 0;
+            if (has("flower") || has("tulip") || has("sapling")) return 0;
+            if (has("water") || name == "bubble_column") return 3;
+            if (has("lava")) return 9;
+            if (has("snow")) return 7;
+            if (has("ice")) return 8;
+            if (has("leaves")) return 2;
+            if (name == "grass_block" || name == "grass" || has("moss")) return 1;
+            if (has("red_sand")) return 12;
+            if (has("sand") || has("end_stone")) return 4;
+            if (has("dirt") || has("podzol") || has("mud") || has("farmland") || has("grass_path")) return 6;
+            if (has("terracotta") || has("hardened_clay") || has("brick")) return 11;
+            if (has("log") || has("wood") || has("planks") || has("fence") || has("stairs")) return 10;
+            if (has("deepslate") || has("blackstone") || has("obsidian") || has("basalt")) return 13;
+            if (has("stone") || has("andesite") || has("gravel") || has("ore") || has("tuff")) return 5;
+            return 14;
+          }
+
+          struct Reader {
+            const uint8_t *p, *end;
+            bool ok = true;
+            Reader(const uint8_t *data, size_t size) : p(data), end(data + size) {}
+            const uint8_t *take(size_t n) {
+              if (!ok || static_cast<size_t>(end - p) < n) { ok = false; return nullptr; }
+              const uint8_t *at = p;
+              p += n;
+              return at;
+            }
+            uint64_t fixed(int bytes) {
+              const uint8_t *at = take(bytes);
+              uint64_t v = 0;
+              for (int i = 0; at && i < bytes; ++i) v |= static_cast<uint64_t>(at[i]) << (8 * i);
+              return v;
+            }
+            uint64_t varint() {
+              uint64_t v = 0;
+              for (int shift = 0; shift < 64; shift += 7) {
+                const uint8_t *at = take(1);
+                if (!at) return 0;
+                v |= static_cast<uint64_t>(*at & 0x7f) << shift;
+                if (!(*at & 0x80)) return v;
+              }
+              ok = false;
+              return 0;
+            }
+          };
+
+          // Skips one little-endian NBT value; keeps the top level "name" string.
+          inline void nbtValue(Reader &r, int type, int depth, std::string *name) {
+            if (depth > 16) { r.ok = false; return; }
+            static const int sizes[] = {0, 1, 2, 4, 8, 4, 8};
+            if (type >= 1 && type <= 6) r.take(sizes[type]);
+            else if (type == 7) r.take(r.fixed(4));
+            else if (type == 8) r.take(r.fixed(2));
+            else if (type == 11) r.take(r.fixed(4) * 4);
+            else if (type == 12) r.take(r.fixed(4) * 8);
+            else if (type == 9) {
+              const int inner = static_cast<int>(r.fixed(1));
+              const uint64_t count = r.fixed(4);
+              for (uint64_t i = 0; i < count && r.ok && inner; ++i) nbtValue(r, inner, depth + 1, nullptr);
+            } else if (type == 10) {
+              while (r.ok) {
+                const int child = static_cast<int>(r.fixed(1));
+                if (!child) return;
+                const size_t len = r.fixed(2);
+                const uint8_t *key = r.take(len);
+                if (!key) return;
+                if (name && child == 8 && len == 4 && std::memcmp(key, "name", 4) == 0) {
+                  const size_t n = r.fixed(2);
+                  const uint8_t *s = r.take(n);
+                  if (s) name->assign(reinterpret_cast<const char *>(s), n);
+                } else {
+                  nbtValue(r, child, depth + 1, nullptr);
+                }
+              }
+            } else {
+              r.ok = false;
+            }
+          }
+
+          // Highest visible block of each column in one 16x16x16 piece.
+          struct Sub {
+            uint64_t seq = 0;
+            bool gone = false;
+            int8_t top[256];
+            uint8_t color[256];
+          };
+
+          inline bool decodeSub(const uint8_t *data, size_t size, Sub &out) {
+            std::memset(out.top, -1, sizeof out.top);
+            Reader r(data, size);
+            const int version = static_cast<int>(r.fixed(1));
+            if (version == 8 || version == 9) {
+              if (r.fixed(1) == 0) return r.ok;
+              if (version == 9) r.fixed(1);
+            } else if (version != 1) {
+              return false;
+            }
+            const int bits = static_cast<int>(r.fixed(1) >> 1);
+            if (bits > 16) return false;
+            const int perWord = bits ? 32 / bits : 0;
+            const uint8_t *words = bits ? r.take((4096 + perWord - 1) / perWord * 4) : nullptr;
+            const uint64_t count = bits ? r.fixed(4) : 1;
+            if (!r.ok || count > 4096) return false;
+            std::vector<uint8_t> palette(count);
+            for (uint64_t i = 0; i < count && r.ok; ++i) {
+              std::string name;
+              const int type = static_cast<int>(r.fixed(1));
+              r.take(r.fixed(2));
+              nbtValue(r, type, 0, &name);
+              palette[i] = colorFor(name);
+            }
+            if (!r.ok) return false;
+            for (int column = 0; column < 256; ++column) {  // column = x*16 + z
+              for (int y = 15; y >= 0; --y) {
+                uint32_t index = 0;
+                if (bits) {
+                  const int at = column * 16 + y;
+                  uint32_t word;
+                  std::memcpy(&word, words + at / perWord * 4, 4);
+                  index = (word >> (at % perWord * bits)) & ((1u << bits) - 1);
+                }
+                if (index < count && palette[index]) {
+                  out.top[column] = static_cast<int8_t>(y);
+                  out.color[column] = palette[index];
+                  break;
+                }
+              }
+            }
+            return true;
+          }
+
+          struct Surface {
+            int16_t height[256];  // y just above the top block, x*16 + z
+            uint8_t color[256];   // 0 = nothing there
+          };
+
+          inline uint64_t chunkKey(int x, int z) {
+            return static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32 | static_cast<uint32_t>(z);
+          }
+
+          struct WorldScan {
+            int cx = 0, cz = 0, radius = 32;
+            int files = 0, unreadable = 0;
+            struct Stack { std::unordered_map<int, Sub> subs; };
+            std::unordered_map<uint64_t, Stack> chunks;
+
+            void entry(const uint8_t *key, size_t keySize, const uint8_t *value, size_t size, uint64_t seq, bool deleted) {
+              if (keySize != 10 || key[8] != 0x2f) return;  // overworld block pieces only
+              int32_t x, z;
+              std::memcpy(&x, key, 4);
+              std::memcpy(&z, key + 4, 4);
+              if (std::abs(static_cast<long>(x) - cx) > radius || std::abs(static_cast<long>(z) - cz) > radius) return;
+              Sub &sub = chunks[chunkKey(x, z)].subs[static_cast<int8_t>(key[9])];
+              if (sub.seq > seq) return;  // a newer copy was already read
+              sub.gone = deleted || !decodeSub(value, size, sub);
+              sub.seq = seq;
+            }
+
+            static bool readFile(const std::string &path, Bytes &out) {
+              FILE *f = std::fopen(path.c_str(), "rb");
+              if (!f) return false;
+              out.clear();
+              uint8_t buffer[65536];
+              size_t n;
+              while ((n = std::fread(buffer, 1, sizeof buffer, f)) > 0) out.insert(out.end(), buffer, buffer + n);
+              std::fclose(f);
+              return true;
+            }
+
+            static bool inflateBlock(const uint8_t *data, size_t size, int windowBits, Bytes &out) {
+              z_stream s{};
+              if (inflateInit2(&s, windowBits) != Z_OK) return false;
+              s.next_in = const_cast<Bytef *>(data);
+              s.avail_in = static_cast<uInt>(size);
+              out.clear();
+              uint8_t buffer[65536];
+              int result = Z_OK;
+              while (result == Z_OK && out.size() < (64u << 20)) {
+                s.next_out = buffer;
+                s.avail_out = sizeof buffer;
+                result = inflate(&s, Z_NO_FLUSH);
+                out.insert(out.end(), buffer, buffer + (sizeof buffer - s.avail_out));
+              }
+              inflateEnd(&s);
+              return result == Z_STREAM_END;
+            }
+
+            // Reads one table block (compression byte follows the data) and visits its entries.
+            template <typename Fn>
+            void block(const Bytes &file, uint64_t offset, uint64_t size, Fn &&visit) {
+              if (offset > file.size() || size + 5 > file.size() - offset) { ++unreadable; return; }
+              const uint8_t *data = file.data() + offset;
+              size_t length = size;
+              const int kind = data[size];
+              Bytes plain;
+              if (kind == 4 || kind == 2) {
+                if (!inflateBlock(data, size, kind == 4 ? -15 : 15, plain)) { ++unreadable; return; }
+                data = plain.data();
+                length = plain.size();
+              } else if (kind != 0) {
+                ++unreadable;
+                return;
+              }
+              if (length < 4) return;
+              uint32_t restarts;
+              std::memcpy(&restarts, data + length - 4, 4);
+              if ((static_cast<uint64_t>(restarts) + 1) * 4 > length) return;
+              Reader r(data, length - (restarts + 1) * 4);
+              Bytes key;
+              while (r.ok && r.p < r.end) {
+                const uint64_t shared = r.varint(), fresh = r.varint(), valueSize = r.varint();
+                const uint8_t *rest = r.take(fresh);
+                const uint8_t *value = r.take(valueSize);
+                if (!r.ok || shared > key.size()) break;
+                key.resize(shared);
+                key.insert(key.end(), rest, rest + fresh);
+                visit(key, value, valueSize);
+              }
+            }
+
+            void table(const Bytes &file) {
+              if (file.size() < 48) return;
+              Reader footer(file.data() + file.size() - 48, 48);
+              footer.varint();
+              footer.varint();
+              const uint64_t indexOffset = footer.varint(), indexSize = footer.varint();
+              if (!footer.ok) return;
+              block(file, indexOffset, indexSize, [&](const Bytes &, const uint8_t *handle, size_t n) {
+                Reader h(handle, n);
+                const uint64_t offset = h.varint(), size = h.varint();
+                if (!h.ok) return;
+                block(file, offset, size, [&](const Bytes &key, const uint8_t *value, size_t valueSize) {
+                  if (key.size() < 8) return;
+                  uint64_t tag;
+                  std::memcpy(&tag, key.data() + key.size() - 8, 8);
+                  entry(key.data(), key.size() - 8, value, valueSize, tag >> 8, (tag & 0xff) == 0);
+                });
+              });
+            }
+
+            void batch(const Bytes &record) {
+              Reader r(record.data(), record.size());
+              uint64_t seq = r.fixed(8);
+              const uint64_t count = r.fixed(4);
+              for (uint64_t i = 0; i < count && r.ok; ++i, ++seq) {
+                const bool put = r.fixed(1) == 1;
+                const size_t keySize = r.varint();
+                const uint8_t *key = r.take(keySize);
+                size_t size = 0;
+                const uint8_t *value = nullptr;
+                if (put) { size = r.varint(); value = r.take(size); }
+                if (r.ok) entry(key, keySize, value, size, seq, !put);
+              }
+            }
+
+            // Recent changes live in the .log file until the game folds them into tables.
+            void log(const Bytes &file) {
+              Bytes record;
+              for (size_t at = 0; at + 7 <= file.size();) {
+                const size_t left = 32768 - at % 32768;
+                if (left < 7) { at += left; continue; }
+                const size_t length = file[at + 4] | file[at + 5] << 8;
+                const int type = file[at + 6];
+                if (type == 0) { at += left; continue; }
+                if (length + 7 > left || at + 7 + length > file.size()) break;  // still being written
+                if (type == 1 || type == 2) record.clear();
+                record.insert(record.end(), file.begin() + at + 7, file.begin() + at + 7 + length);
+                if (type == 1 || type == 4) batch(record);
+                at += 7 + length;
+              }
+            }
+
+            bool read(const std::string &folder) {
+              DIR *dir = opendir(folder.c_str());
+              if (!dir) return false;
+              std::vector<std::string> names;
+              while (dirent *e = readdir(dir)) names.push_back(e->d_name);
+              closedir(dir);
+              Bytes data;
+              for (const auto &name : names) {
+                const auto dot = name.rfind('.');
+                const std::string ext = dot == std::string::npos ? "" : name.substr(dot);
+                if ((ext != ".ldb" && ext != ".log") || !readFile(folder + "/" + name, data)) continue;
+                ++files;
+                if (ext == ".ldb") table(data);
+                else log(data);
+              }
+              return true;
+            }
+
+            std::unordered_map<uint64_t, Surface> surfaces() const {
+              std::unordered_map<uint64_t, Surface> out;
+              for (const auto &[key, stack] : chunks) {
+                std::vector<int> levels;
+                for (const auto &[y, sub] : stack.subs)
+                  if (!sub.gone) levels.push_back(y);
+                std::sort(levels.rbegin(), levels.rend());
+                Surface s{};
+                for (int y : levels) {
+                  const Sub &sub = stack.subs.at(y);
+                  for (int i = 0; i < 256; ++i)
+                    if (!s.color[i] && sub.top[i] >= 0) {
+                      s.height[i] = static_cast<int16_t>(y * 16 + sub.top[i] + 1);
+                      s.color[i] = sub.color[i];
+                    }
+                }
+                out.emplace(key, s);
+              }
+              return out;
+            }
+          };
+
+          // The game keeps the open world's files open, so its folder is listed in /proc.
+          inline std::string openWorldFolder() {
+            DIR *dir = opendir("/proc/self/fd");
+            if (!dir) return {};
+            std::string found;
+            while (dirent *e = readdir(dir)) {
+              char target[1024];
+              const std::string link = std::string("/proc/self/fd/") + e->d_name;
+              const ssize_t n = readlink(link.c_str(), target, sizeof target - 1);
+              if (n <= 0) continue;
+              const std::string path(target, n);
+              const auto db = path.rfind("/db/");
+              if (db != std::string::npos && path.find("minecraftWorlds") != std::string::npos) {
+                found = path.substr(0, db + 3);
+                break;
+              }
+            }
+            closedir(dir);
+            return found;
+          }
+
+          }  // namespace lod
+          LODEOF
+          cat > src/mesh.hpp <<'LODEOF'
+          #pragma once
+          // Turns column surfaces into coloured blocks that get coarser with distance.
+          #include <cstdlib>
+          #include <vector>
+          #include "world.hpp"
+
+          namespace lod {
+
+          struct Vertex { float x, y, z; uint8_t r, g, b, a; };
+
+          struct Mesh {
+            int originX = 0, originZ = 0;  // blocks; vertex x and z are relative to this
+            float range = 512;             // blocks, where the haze is complete
+            int chunks = 0;
+            std::vector<Vertex> vertices;
+          };
+
+          inline int floorDiv(int a, int b) { return a / b - (a % b < 0); }
+
+          // Chunks within "inner" of the player are left to the game.
+          inline Mesh buildMesh(const std::unordered_map<uint64_t, Surface> &world, int cx, int cz, int radius, int inner = 4) {
+            Mesh mesh;
+            mesh.originX = cx * 16;
+            mesh.originZ = cz * 16;
+            mesh.range = radius * 16.f;
+            auto column = [&](int x, int z, int &height, uint8_t &color) {
+              const auto it = world.find(chunkKey(floorDiv(x, 16), floorDiv(z, 16)));
+              if (it == world.end()) return false;
+              const int i = (x - floorDiv(x, 16) * 16) * 16 + (z - floorDiv(z, 16) * 16);
+              height = it->second.height[i];
+              color = it->second.color[i];
+              return color != 0;
+            };
+            for (const auto &[key, surface] : world) {
+              (void)surface;
+              const int x = static_cast<int32_t>(key >> 32), z = static_cast<int32_t>(key & 0xffffffffu);
+              const int d = std::max(std::abs(x - cx), std::abs(z - cz));
+              if (d <= inner || d > radius) continue;
+              ++mesh.chunks;
+              const int step = d <= 12 ? 2 : d <= 22 ? 4 : 8;
+              for (int bx = 0; bx < 16; bx += step)
+                for (int bz = 0; bz < 16; bz += step) {
+                  const int wx = x * 16 + bx, wz = z * 16 + bz;
+                  int h;
+                  uint8_t c;
+                  if (!column(wx + step / 2, wz + step / 2, h, c)) continue;
+                  const Rgb rgb = kColors[c];
+                  const float x0 = static_cast<float>(wx - mesh.originX), z0 = static_cast<float>(wz - mesh.originZ);
+                  const float x1 = x0 + step, z1 = z0 + step;
+                  auto quad = [&](float shade, const float (&p)[4][3]) {
+                    for (int i : {0, 1, 2, 0, 2, 3})
+                      mesh.vertices.push_back({p[i][0], p[i][1], p[i][2], static_cast<uint8_t>(rgb.r * shade),
+                                               static_cast<uint8_t>(rgb.g * shade), static_cast<uint8_t>(rgb.b * shade), 255});
+                  };
+                  const float y = static_cast<float>(h);
+                  quad(1.f, {{x0, y, z0}, {x1, y, z0}, {x1, y, z1}, {x0, y, z1}});
+                  // Walls down to lower neighbours, so hills have no holes.
+                  const int sides[4][2] = {{-step, 0}, {step, 0}, {0, -step}, {0, step}};
+                  for (int s = 0; s < 4; ++s) {
+                    int nh;
+                    uint8_t nc;
+                    if (!column(wx + step / 2 + sides[s][0], wz + step / 2 + sides[s][1], nh, nc)) nh = h - 8;
+                    if (nh >= h) continue;
+                    const float low = static_cast<float>(nh - (step > 2 ? 2 : 0));
+                    const float ax = s == 1 ? x1 : x0, az = s == 3 ? z1 : z0;
+                    const float ex = s < 2 ? ax : x1, ez = s < 2 ? z1 : az;
+                    quad(s < 2 ? 0.65f : 0.8f, {{ax, y, az}, {ex, y, ez}, {ex, low, ez}, {ax, low, az}});
+                  }
+                }
+            }
+            return mesh;
+          }
+
+          }  // namespace lod
+          LODEOF
           cat > src/lodcore.hpp <<'LODEOF'
           #pragma once
           #include <GLES3/gl3.h>
           #include <cmath>
           #include <cstring>
+          #include "mesh.hpp"
 
           namespace lod {
 
@@ -80,6 +526,60 @@ jobs:
           struct Markers {
             GLuint program = 0, vao = 0, vbo = 0;
             GLint uMat = -1, uColor = -1;
+            GLuint land = 0, landVao = 0, landVbo = 0;
+            GLint lMat = -1, lOffset = -1, lRange = -1;
+            GLsizei landCount = 0;
+            float originX = 0, originZ = 0, range = 512;
+
+            static GLuint link(const char *vertex, const char *fragment) {
+              GLuint vs = compile(GL_VERTEX_SHADER, vertex), fs = compile(GL_FRAGMENT_SHADER, fragment);
+              if (!vs || !fs) return 0;
+              GLuint p = glCreateProgram();
+              glAttachShader(p, vs);
+              glAttachShader(p, fs);
+              glLinkProgram(p);
+              glDeleteShader(vs);
+              glDeleteShader(fs);
+              GLint ok = 0;
+              glGetProgramiv(p, GL_LINK_STATUS, &ok);
+              return ok ? p : 0;
+            }
+
+            // Sends a new terrain mesh to the graphics chip.
+            void upload(const Mesh &mesh) {
+              GLint vaoOld, vboOld;
+              glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vaoOld);
+              glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vboOld);
+              if (!land) {
+                land = link(
+                    "#version 300 es\nlayout(location=0) in vec3 p; layout(location=1) in vec4 col;"
+                    "uniform mat4 m; uniform vec3 offset; uniform float range; out vec4 v;"
+                    "void main(){ vec3 q = p + offset; vec4 c = m * vec4(q,1.0);"
+                    "float haze = smoothstep(0.55, 1.0, length(q.xz) / range);"
+                    "v = vec4(mix(col.rgb, vec3(0.66,0.80,0.99), haze), 1.0);"
+                    "gl_Position = vec4(c.xy, c.w - 1.0, c.w); }",
+                    "#version 300 es\nprecision mediump float; in vec4 v; out vec4 o; void main(){ o = v; }");
+                if (!land) return;
+                lMat = glGetUniformLocation(land, "m");
+                lOffset = glGetUniformLocation(land, "offset");
+                lRange = glGetUniformLocation(land, "range");
+                glGenVertexArrays(1, &landVao);
+                glGenBuffers(1, &landVbo);
+              }
+              glBindVertexArray(landVao);
+              glBindBuffer(GL_ARRAY_BUFFER, landVbo);
+              glBufferData(GL_ARRAY_BUFFER, mesh.vertices.size() * sizeof(Vertex), mesh.vertices.data(), GL_STATIC_DRAW);
+              glEnableVertexAttribArray(0);
+              glEnableVertexAttribArray(1);
+              glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
+              glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), reinterpret_cast<void *>(12));
+              landCount = static_cast<GLsizei>(mesh.vertices.size());
+              originX = static_cast<float>(mesh.originX);
+              originZ = static_cast<float>(mesh.originZ);
+              range = mesh.range;
+              glBindVertexArray(vaoOld);
+              glBindBuffer(GL_ARRAY_BUFFER, vboOld);
+            }
 
             static GLuint compile(GLenum type, const char *src) {
               GLuint s = glCreateShader(type);
@@ -137,7 +637,8 @@ jobs:
             // Call after the sky but before the world, into the game's own framebuffer. The
             // depth buffer is cleared again afterwards, so everything the game draws next
             // paints over these shapes. All GL state is put back.
-            void draw(const float *viewProj) {
+            // eye is the camera in world blocks; without terrain the test pillars show.
+            void draw(const float *viewProj, const float *eye = nullptr) {
               GLint prog, vaoOld, vboOld, depthFunc;
               glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
               glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vaoOld);
@@ -159,6 +660,14 @@ jobs:
                 glDepthMask(1);
                 glClearDepthf(1.f);  // start empty, whatever an earlier frame left behind
                 glClear(GL_DEPTH_BUFFER_BIT);
+                if (land && landCount && eye) {
+                  glUseProgram(land);
+                  glBindVertexArray(landVao);
+                  glUniformMatrix4fv(lMat, 1, GL_FALSE, viewProj);
+                  glUniform3f(lOffset, originX - eye[0], -eye[1], originZ - eye[2]);
+                  glUniform1f(lRange, range);
+                  glDrawArrays(GL_TRIANGLES, 0, landCount);
+                } else {
                 glUseProgram(program);
                 glBindVertexArray(vao);
                 glUniformMatrix4fv(uMat, 1, GL_FALSE, viewProj);
@@ -166,6 +675,7 @@ jobs:
                 for (int i = 0; i < 4; ++i) {
                   glUniform4fv(uColor, 1, colors[i]);
                   glDrawArrays(GL_TRIANGLES, i * 6, 6);
+                }
                 }
                 glClearDepthf(clearDepth);  // the game's own setting, ready for the world
                 glClear(GL_DEPTH_BUFFER_BIT);
@@ -296,6 +806,8 @@ jobs:
 
           #include "lodcore.hpp"
           #include "scan.hpp"
+          #include <chrono>
+          #include <memory>
 
           namespace {
 
@@ -334,6 +846,91 @@ jobs:
           ArraysFn gArrays = nullptr;
           int gDrawHooks = 0;
 
+          std::mutex gFindLock;
+          std::string gTyped;  // coordinates typed into the menu
+          std::vector<uintptr_t> gHits;
+          std::string gFindNote = "type your coordinates in the menu, then press Find me";
+          std::atomic<bool> gBusy{false};
+
+          std::mutex gMeshLock;
+          std::shared_ptr<lod::Mesh> gPending;  // built by the loader, not yet on screen
+          std::string gLandNote = "waiting for your position";
+          std::atomic<int> gRadius{32};
+          std::atomic<bool> gReload{false};
+
+          bool playerPosition(lod::Vec3 &out) {
+            std::lock_guard<std::mutex> lock(gFindLock);
+            return !gBusy && lod::currentPosition(gHits, out);
+          }
+
+          void note(const std::string &text) {
+            std::lock_guard<std::mutex> lock(gMeshLock);
+            gLandNote = text;
+          }
+
+          // Background thread: reads the world around the player and builds the mesh.
+          void loader() {
+            using Clock = std::chrono::steady_clock;
+            std::unordered_map<uint64_t, lod::Surface> world;
+            std::string folder;
+            int loadX = 0, loadZ = 0, loadRadius = 0, meshX = 0, meshZ = 0;
+            Clock::time_point loaded{};
+            while (true) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(500));
+              lod::Vec3 you;
+              if (!gOn || !playerPosition(you)) continue;
+              const std::string now = lod::openWorldFolder();
+              if (now.empty()) { note("world folder not found"); continue; }
+              const int cx = static_cast<int>(std::floor(you.x / 16)), cz = static_cast<int>(std::floor(you.z / 16));
+              const int radius = gRadius;
+              const bool stale = now != folder || radius != loadRadius || std::abs(cx - loadX) > 4 ||
+                                 std::abs(cz - loadZ) > 4 || Clock::now() - loaded > std::chrono::seconds(60);
+              const bool asked = gReload.exchange(false);
+              bool rebuild = cx != meshX || cz != meshZ;
+              if (stale || asked) {
+                if (now != folder) note("reading world...");
+                lod::WorldScan scan;
+                scan.cx = cx;
+                scan.cz = cz;
+                scan.radius = radius + 4;
+                if (!scan.read(now)) { note("cannot open the world folder"); continue; }
+                world = scan.surfaces();
+                folder = now;
+                loadX = cx;
+                loadZ = cz;
+                loadRadius = radius;
+                loaded = Clock::now();
+                rebuild = true;
+                if (world.empty()) note("no chunks read | files " + std::to_string(scan.files) + " unreadable " +
+                                        std::to_string(scan.unreadable));
+              }
+              if (!rebuild || world.empty()) continue;
+              auto mesh = std::make_shared<lod::Mesh>(lod::buildMesh(world, cx, cz, radius));
+              meshX = cx;
+              meshZ = cz;
+              std::lock_guard<std::mutex> lock(gMeshLock);
+              gLandNote = std::to_string(mesh->chunks) + " far chunks, " +
+                          std::to_string(mesh->vertices.size() / 3000) + "k triangles (" +
+                          std::to_string(world.size()) + " read)";
+              gPending = mesh;
+            }
+          }
+
+          // On the render thread, with the game's context current.
+          void drawFar(const float *viewProj) {
+            std::shared_ptr<lod::Mesh> fresh;
+            {
+              std::unique_lock<std::mutex> lock(gMeshLock, std::try_to_lock);
+              if (lock.owns_lock()) fresh.swap(gPending);
+            }
+            if (fresh) gMarkers.upload(*fresh);
+            lod::Vec3 you;
+            float eye[3];
+            const bool known = playerPosition(you);
+            if (known) { eye[0] = you.x; eye[1] = you.y; eye[2] = you.z; }
+            gMarkers.draw(viewProj, known ? eye : nullptr);
+          }
+
           // The first draw that writes depth with a world camera is the start of the solid
           // world: the sky is already there, and nothing is in front of it yet.
           void beforeDraw() {
@@ -345,7 +942,7 @@ jobs:
             glGetIntegerv(GL_VIEWPORT, viewport);
             if (!writes || viewport[2] * 2 < gScreenWidth) return;
             gDrawing = true;
-            gMarkers.draw(gPicker.best());
+            drawFar(gPicker.best());
             gDrawing = false;
             gDrawn = true;
           }
@@ -362,12 +959,6 @@ jobs:
             beforeDraw();
             gArrays(mode, first, count);
           }
-
-          std::mutex gFindLock;
-          std::string gTyped;  // coordinates typed into the menu
-          std::vector<uintptr_t> gHits;
-          std::string gFindNote = "type your coordinates in the menu, then press Find me";
-          std::atomic<bool> gBusy{false};
 
           // Reads the first three whole numbers, so "306 -60 44" and "306, -60, 44" both work.
           bool parse(const std::string &text, int (&out)[3]) {
@@ -403,8 +994,8 @@ jobs:
             static int frames = 0;
             if (++frames % 30) return;
             const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
-            char line[5][160];
-            std::snprintf(line[0], sizeof line[0], "LOD probe 0.4.0 | %s", version ? version : "no GL");
+            char line[6][160];
+            std::snprintf(line[0], sizeof line[0], "LOD probe 0.5.0 | %s", version ? version : "no GL");
             std::snprintf(line[1], sizeof line[1], "matrix hook: %s | uploads: %d",
                           gHookedMatrix ? "ok" : "FAILED", gUploads.exchange(0));
             std::snprintf(line[2], sizeof line[2], "camera: %s", found ? "FOUND" : "not found");
@@ -418,7 +1009,11 @@ jobs:
             }
             std::snprintf(line[4], sizeof line[4], "layer: %s | draw hooks: %d/3", gBehind ? "behind world" : "not drawn", gDrawHooks);
             std::vector<pl::modmenu::DrawCommand> commands;
-            for (int i = 0; i < 5; ++i) {
+            {
+              std::lock_guard<std::mutex> lock(gMeshLock);
+              std::snprintf(line[5], sizeof line[5], "terrain: %s", gLandNote.c_str());
+            }
+            for (int i = 0; i < 6; ++i) {
               pl::modmenu::DrawCommand c;
               c.type = pl::modmenu::DrawCommandType::Text;
               c.x = 60;
@@ -436,6 +1031,7 @@ jobs:
               if (eglGetCurrentContext() != gContext) {  // new context: old GL objects are gone
                 gContext = eglGetCurrentContext();
                 gMarkers = lod::Markers{};
+                gReload = true;
               }
               EGLint width = 0;
               eglQuerySurface(display, surface, EGL_WIDTH, &width);
@@ -461,13 +1057,15 @@ jobs:
             bool enable(pl::mod::ModContext &context) {
               gOn = true;
               (void)pl::modmenu::ModuleBuilder("lod_probe", "LOD Probe")
-                  .description("Test markers 128 blocks away")
+                  .description("Distant terrain beyond the render distance")
                   .modId(context.id())
                   .defaultEnabled(true)
                   .onToggle([](std::string_view, bool enabled) {
                     gOn = enabled;
                     if (!enabled) pl::modmenu::submitDrawCommands("lod_probe", {});
                   })
+                  .config("radius", "Far distance (chunks)", pl::modmenu::ConfigType::SliderInt, "32", "8", "48")
+                  .config("reload", "Reload terrain", pl::modmenu::ConfigType::Button)
                   .config("coords", "Your coordinates", pl::modmenu::ConfigType::Text, "")
                   .config("find", "Find me", pl::modmenu::ConfigType::Button)
                   .onConfigChanged([](std::string_view, std::string_view key, std::string_view value) {
@@ -476,6 +1074,11 @@ jobs:
                       gTyped = std::string(value);
                     } else if (key == "find") {
                       findMe();
+                    } else if (key == "reload") {
+                      gReload = true;
+                    } else if (key == "radius") {
+                      int n = 0;
+                      if (std::sscanf(std::string(value).c_str(), "%d", &n) == 1 && n >= 8 && n <= 48) gRadius = n;
                     }
                   })
                   .registerModule();
@@ -493,6 +1096,11 @@ jobs:
               if (!gHookedSwap)
                 gHookedSwap = hookSymbol("libEGL.so", "eglSwapBuffers",
                                          reinterpret_cast<void *>(swapHook), reinterpret_cast<void **>(&gSwap));
+              static bool started = false;
+              if (!started) {
+                started = true;
+                std::thread(loader).detach();
+              }
               context.logger().info(gHookedSwap && gHookedMatrix ? "LOD probe hooks installed"
                                                                  : "LOD probe hook failed");
               return true;
@@ -511,10 +1119,10 @@ jobs:
           PL_REGISTER_MOD(LodProbe, gMod);
           LODEOF
           # Menu structs must match LeviLauncher 1.7.8, or the game crashes on start.
-          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/; s/"0.1.0"/"0.4.0"/' CMakeLists.txt
+          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/; s/"0.1.0"/"0.5.0"/' CMakeLists.txt
           grep -q cc08b40a31471d3e2dedb267f5f17b28da2b0604 CMakeLists.txt
           sed -i 's/"clange_me" CACHE STRING "LeviLauncher mod author"/"Abhi123boss" CACHE STRING "LeviLauncher mod author"/; s/"clange_me"/"lod_probe"/g; s/"Clange Me Mod"/"LOD Probe"/' CMakeLists.txt
-          echo 'target_link_libraries(lod_probe PRIVATE EGL GLESv3 dl)' >> CMakeLists.txt
+          echo 'target_link_libraries(lod_probe PRIVATE EGL GLESv3 dl z)' >> CMakeLists.txt
       - name: Build
         shell: pwsh
         run: ./scripts/package.ps1 -Abi arm64-v8a
